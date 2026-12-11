@@ -15,13 +15,17 @@ from zoneinfo import ZoneInfo
 
 from app.config import DISPLAY_INTERVAL_SECONDS, PROMPT_SECONDS, REQUEST_SECONDS, SESSION_SECONDS
 from app.totp_service import InvalidSecret, TOTPConfig, generate, parse_secret
-from app.transport import Buttons, RateLimited, Transport, Unavailable
+from app.transport import ButtonRows, RateLimited, Transport, Unavailable
 
 logger = logging.getLogger(__name__)
 
+SESSION_DURATIONS = {"duration_600": 600, "duration_1800": 1800, "duration_7200": 7200}
+
 ONBOARDING = (
-    "<b>Private five-minute 2FA sessions</b>\n\n"
-    "Send a setup secret to generate codes for five minutes. Your session is available "
+    "<b>Private temporary 2FA sessions</b>\n\n"
+    "Send a setup secret to generate codes for five minutes by default. "
+    "Use Extend to reset the remaining time to 10 minutes, 30 minutes, or 2 hours. "
+    "Your session is available "
     "only in this private chat. Secrets stay in the bot's memory and are never saved.\n\n"
     "Telegram and the running bot process your secret. Bot chats are not end-to-end "
     "encrypted. The bot attempts to delete your secret immediately and session messages "
@@ -57,10 +61,14 @@ class Session:
     messages: set[int] = field(default_factory=set)
     code_message: int | None = None
     last_window: int | None = None
-    last_display: tuple[int, int, int] | None = None
+    last_display: tuple[int, int, int, int] | None = None
     tasks: set[asyncio.Task] = field(default_factory=set)
     render_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     manual_task: asyncio.Task | None = None
+    expiry_task: asyncio.Task | None = None
+    duration: int = SESSION_SECONDS
+    choosing_duration: bool = False
+    revision: int = 0
 
 
 class SessionManager:
@@ -127,7 +135,7 @@ class SessionManager:
             config,
         )
         self.sessions[user_id] = session
-        self._spawn(self._expire(session), session)
+        session.expiry_task = self._spawn(self._expire(session), session)
         return session
 
     def _end(self, session: Session) -> None:
@@ -139,6 +147,7 @@ class SessionManager:
         session.last_window = None
         session.last_display = None
         session.manual_task = None
+        session.expiry_task = None
         current = asyncio.current_task()
         for task in tuple(session.tasks):
             if task is not current:
@@ -217,7 +226,7 @@ class SessionManager:
             raw = ""
             session = self._new(user_id, chat_id, config)
             config = None
-            # Return immediately; input handlers must not retain raw updates for five minutes.
+            # Return immediately; input handlers must not retain raw updates during sessions.
             self._spawn(self._refresh_loop(session), session)
             return "accepted"
 
@@ -248,11 +257,24 @@ class SessionManager:
             if action == "stop":
                 self._end(session)
                 return True
-            if action == "refresh":
-                if session.manual_task is None or session.manual_task.done():
-                    session.manual_task = self._spawn(self._render(session), session)
-                return True
-            return False
+            if action in ("extend", "back"):
+                session.choosing_duration = action == "extend"
+                session.revision += 1
+            elif action in SESSION_DURATIONS:
+                duration = SESSION_DURATIONS[action]
+                session.deadline = self.clock.monotonic() + duration
+                session.ends_at = self.clock.unix() + duration
+                session.duration = duration
+                session.choosing_duration = False
+                session.revision += 1
+                if session.expiry_task is not None:
+                    session.expiry_task.cancel()
+                session.expiry_task = self._spawn(self._expire(session), session)
+            elif action != "refresh":
+                return False
+            if session.manual_task is None or session.manual_task.done():
+                session.manual_task = self._spawn(self._render(session), session)
+            return True
 
     async def cancel(self, user_id: int, chat_id: int, message_id: int | None = None) -> None:
         if not self._private(user_id, chat_id):
@@ -294,7 +316,7 @@ class SessionManager:
         filled = max(0, min(10, math.ceil(remaining * 10 / total)))
         return "▓" * filled + "░" * (10 - filled)
 
-    def _display(self, session: Session) -> tuple[str, tuple[int, int, int]]:
+    def _display(self, session: Session) -> tuple[str, tuple[int, int, int, int]]:
         # Synchronous generation leaves no local config object suspended across an await.
         assert session.config is not None
         now = self.clock.unix()
@@ -302,19 +324,43 @@ class SessionManager:
         code_remaining = max(0, min(session.config.period, math.ceil(expires - now)))
         session_remaining = max(0, math.ceil(session.deadline - self.clock.monotonic()))
         minutes, seconds = divmod(session_remaining, 60)
+        hours, minutes = divmod(minutes, 60)
+        countdown = f"{minutes:02d}:{seconds:02d}"
+        if hours:
+            countdown = f"{hours}:{countdown}"
         code_end = datetime.fromtimestamp(expires, self.timezone).strftime("%H:%M:%S")
         session_end = datetime.fromtimestamp(session.ends_at, self.timezone).strftime("%H:%M:%S")
         text = (
             f"Your 2FA code: <code>{code}</code>\n"
             f"Refresh in: ~{code_remaining}s\n"
             f"<code>{self._time_bar(code_remaining, session.config.period)}</code>\n\n"
-            f"Session remaining: ~{minutes:02d}:{seconds:02d}\n"
-            f"<code>{self._time_bar(session_remaining, SESSION_SECONDS)}</code>\n\n"
+            f"Session remaining: ~{countdown}\n"
+            f"<code>{self._time_bar(session_remaining, session.duration)}</code>\n\n"
             f"Code valid until: {code_end}\nSession ends at: {session_end}\n"
             f"Timezone: {escape(str(self.timezone))}\n\n"
             f"Timers update about every {DISPLAY_INTERVAL_SECONDS}s · Stop ends it early."
         )
-        return text, (int(now) // session.config.period, code_remaining, session_remaining)
+        return text, (
+            int(now) // session.config.period, code_remaining, session_remaining, session.revision
+        )
+
+    @staticmethod
+    def _buttons(session: Session) -> ButtonRows:
+        stop = ("Stop", f"stop:{session.token}")
+        if session.choosing_duration:
+            return ButtonRows((
+                (
+                    ("10 min", f"duration_600:{session.token}"),
+                    ("30 min", f"duration_1800:{session.token}"),
+                    ("2h", f"duration_7200:{session.token}"),
+                ),
+                (("Back", f"back:{session.token}"), stop),
+            ))
+        return ButtonRows(((
+            ("Refresh", f"refresh:{session.token}"),
+            ("Extend", f"extend:{session.token}"),
+            stop,
+        ),))
 
     async def _render(self, session: Session) -> None:
         async with session.render_lock:
@@ -322,10 +368,7 @@ class SessionManager:
                 text, display = self._display(session)
                 if display == session.last_display and session.code_message is not None:
                     return
-                buttons: Buttons = (
-                    ("Refresh", f"refresh:{session.token}"),
-                    ("Stop", f"stop:{session.token}"),
-                )
+                buttons = self._buttons(session)
                 try:
                     timeout = min(REQUEST_SECONDS, session.deadline - self.clock.monotonic())
                     if timeout <= 0:
@@ -353,6 +396,9 @@ class SessionManager:
                     if self._alive(session):
                         session.last_window = display[0]
                         session.last_display = display
+                        # A control can change state while the API edit is in flight.
+                        if session.revision != display[3]:
+                            continue
                     return
                 except RateLimited as exc:
                     delay = max(0.1, exc.retry_after)

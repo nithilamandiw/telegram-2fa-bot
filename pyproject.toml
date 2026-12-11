@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "temporary-telegram-totp"
 version = "0.1.0"
-description = "Private, memory-only five-minute Telegram TOTP sessions"
+description = "Private, memory-only Telegram TOTP sessions with selectable duration"
 requires-python = ">=3.12"
 dependencies = [
   "aiogram==3.22.0",

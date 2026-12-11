@@ -7,7 +7,7 @@
 <p>
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white" alt="Python 3.12 or newer">
   <img src="https://img.shields.io/badge/Docker-Compose-2496ED?style=flat-square&amp;logo=docker&amp;logoColor=white" alt="Docker Compose">
-  <img src="https://img.shields.io/badge/Session-5_minutes-7C3AED?style=flat-square" alt="Five-minute sessions">
+  <img src="https://img.shields.io/badge/Session-5_minutes_default-7C3AED?style=flat-square" alt="Five-minute sessions by default">
   <img src="https://img.shields.io/badge/TOTP-Memory_only-475569?style=flat-square" alt="TOTP sessions stored in memory only">
 </p>
 
@@ -23,11 +23,11 @@
 
 ---
 
-After owner approval, send a TOTP secret in a private chat. Get a code that refreshes automatically for **five minutes**, with a countdown showing when the code changes and when the session ends.
+After owner approval, send a TOTP secret in a private chat. Get a code that refreshes automatically for **five minutes by default**, with a countdown showing when the code changes and when the session ends. Use **Extend** to reset the remaining session time to **10 minutes**, **30 minutes**, or **2 hours**.
 
 | ⏱️ Temporary sessions | 👤 Separate for each user |
 | --- | --- |
-| Five-minute lifetime with an early **Stop** button. | Each user can view and control only their own session. |
+| Five-minute default with **Extend** and an early **Stop** button. | Each user can view and control only their own session. |
 | **📊 Live countdowns** | **🧠 Memory-only TOTP sessions** |
 | Code and session time bars update about every five seconds. | No saved secrets, codes, or session backups. SQLite stores access decisions only. |
 
@@ -44,10 +44,10 @@ Refresh in: ~25s
 Session remaining: ~04:55
 ▓▓▓▓▓▓▓▓▓▓
 
-[ Refresh ]  [ Stop ]
+[ Refresh ]  [ Extend ]  [ Stop ]
 ```
 
-*Illustrative code. Each code keeps its normal validity period; the five-minute limit applies to the session.*
+*Illustrative code. Each code keeps its normal validity period; Extend changes only the session timer.*
 
 ## Local setup
 
@@ -146,7 +146,10 @@ Unapproved people can check their own ID with `/whoami`, view access status, and
 | `/generate` | Request a secret; the prompt expires after one minute |
 | Send a Base32 secret or `otpauth://totp/...` link | Start a five-minute session |
 | **Refresh** | Update the code and timers without extending the session |
+| **Extend** | Show **10 min**, **30 min**, and **2h** choices in the same message |
 | **Stop** or `/cancel` | End the session and attempt message cleanup |
+
+Selecting a duration resets the remaining time from the moment you click; it does not add time to the existing countdown. Choices are repeatable, and choosing a shorter duration shortens the session. The progress bar resets and the main buttons return. **Back** closes the choices without changing the timer; codes and countdowns keep updating while the choices are open. Remaining time uses `H:MM:SS` for an hour or more and `MM:SS` below an hour.
 
 A new valid secret replaces only that user's session. The bot attempts to delete secret messages immediately and session messages when finished.
 

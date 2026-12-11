@@ -1,10 +1,11 @@
 import asyncio
+from datetime import datetime
 
 import pytest
 
 from app.sessions import SessionManager
 from app.totp_service import generate, parse_secret
-from app.transport import MessageGone, RateLimited, Unavailable
+from app.transport import MessageGone, RateLimited, Unavailable, keyboard
 from tests.conftest import DUMMY_SECRET, settle
 
 
@@ -18,7 +19,7 @@ async def test_two_users_cannot_control_each_other(environment):
     manager, clock, transport = environment
     first = await start(manager, 11)
     second = await start(manager, 22)
-    for action in ("refresh", "stop"):
+    for action in ("refresh", "stop", "extend", "back", "duration_600", "duration_7200"):
         assert not await manager.control(22, 11, first.code_message, first.token, action)
         assert not await manager.control(22, 22, first.code_message, first.token, action)
         assert not await manager.control(11, 22, second.code_message, second.token, action)
@@ -372,4 +373,175 @@ async def test_countdown_uses_imported_period_and_monotonic_session_time(environ
     assert "Session remaining: ~04:50" in transport.messages[11, mid].text
     await clock.advance(290)
     assert session.config is None
+    assert (11, mid) in transport.deleted
+
+
+def button_labels(message):
+    return [[button.text for button in row] for row in keyboard(message.buttons).inline_keyboard]
+
+
+async def test_extend_picker_back_and_live_updates(environment):
+    manager, clock, transport = environment
+    session = await start(manager, 11)
+    mid = session.code_message
+    assert button_labels(transport.messages[11, mid]) == [["Refresh", "Extend", "Stop"]]
+    assert await manager.control(11, 11, mid, session.token, "extend")
+    await settle()
+    picker = [["10 min", "30 min", "2h"], ["Back", "Stop"]]
+    assert button_labels(transport.messages[11, mid]) == picker
+    await clock.advance(30)
+    message = transport.messages[11, mid]
+    assert button_labels(message) == picker
+    assert "Session remaining: ~04:30" in message.text
+    expected = generate(parse_secret(DUMMY_SECRET), clock.unix())[0]
+    assert f"<code>{expected}</code>" in message.text
+    assert await manager.control(11, 11, mid, session.token, "back")
+    await settle()
+    assert button_labels(transport.messages[11, mid]) == [["Refresh", "Extend", "Stop"]]
+    assert session.deadline == 300
+    assert len(transport.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "duration, countdown", [(600, "10:00"), (1800, "30:00"), (7200, "2:00:00")]
+)
+async def test_duration_resets_remaining_and_expires_at_new_deadline(
+    environment, duration, countdown
+):
+    manager, clock, transport = environment
+    session = await start(manager, 11)
+    mid = session.code_message
+    await clock.advance(120)
+    assert await manager.control(11, 11, mid, session.token, "extend")
+    assert await manager.control(11, 11, mid, session.token, f"duration_{duration}")
+    await settle()
+    message = transport.messages[11, mid]
+    assert f"Session remaining: ~{countdown}" in message.text
+    assert message.text.count("▓" * 10) == 2
+    end = datetime.fromtimestamp(clock.unix() + duration, manager.timezone).strftime("%H:%M:%S")
+    assert f"Session ends at: {end}" in message.text
+    assert session.deadline == 120 + duration
+    assert button_labels(message) == [["Refresh", "Extend", "Stop"]]
+    await clock.advance(180)
+    assert manager.sessions[11] is session  # Original five-minute deadline.
+    await clock.advance(duration - 181, wall_seconds=-3600)
+    assert session.config is not None
+    await clock.advance(1)
+    assert session.config is None
+    assert not manager.sessions
+    assert (11, mid) in transport.deleted
+
+
+async def test_repeated_selection_and_shortening_reschedule_expiry(environment):
+    manager, clock, transport = environment
+    session = await start(manager, 11)
+    mid = session.code_message
+    assert await manager.control(11, 11, mid, session.token, "duration_7200")
+    await settle()
+    await clock.advance(60)
+    assert await manager.control(11, 11, mid, session.token, "duration_7200")
+    await settle()
+    assert session.deadline == 7260
+    await clock.advance(60)
+    assert await manager.control(11, 11, mid, session.token, "duration_600")
+    await settle()
+    assert session.deadline == 720
+    # Expiry must still happen with the display blocked on an API request.
+    transport.block_edit = True
+    await clock.advance(5)
+    await clock.advance(595)
+    assert session.config is None
+    assert transport.edit_cancelled.is_set()
+    assert (11, mid) in transport.deleted
+
+
+async def test_extended_countdown_hour_boundary_and_progress(environment):
+    manager, clock, transport = environment
+    session = await start(manager, 11)
+    mid = session.code_message
+    assert await manager.control(11, 11, mid, session.token, "duration_7200")
+    await settle()
+    await clock.advance(3600)
+    text = transport.messages[11, mid].text
+    assert "Session remaining: ~1:00:00" in text
+    assert "▓" * 5 + "░" * 5 in text
+    await clock.advance(1)
+    assert await manager.control(11, 11, mid, session.token, "refresh")
+    await settle()
+    assert "Session remaining: ~59:59" in transport.messages[11, mid].text
+
+
+@pytest.mark.parametrize(
+    "action", ["extend", "back", "duration_600", "duration_1800", "duration_7200"]
+)
+async def test_duration_controls_reject_stale_or_expired_sessions(environment, action):
+    manager, clock, transport = environment
+    session = await start(manager, 11)
+    mid, token = session.code_message, session.token
+    assert not await manager.control(11, 11, mid + 1, token, action)
+    assert not await manager.control(11, 11, mid, "wrong-token", action)
+    replacement = await start(manager, 11, mid=2)
+    assert not await manager.control(11, 11, mid, token, action)
+    # Exercise the expiry guard before the background expiry task has run.
+    clock.now = replacement.deadline
+    assert not await manager.control(11, 11, replacement.code_message, replacement.token, action)
+    await settle()
+    assert replacement.config is None
+    assert not manager.sessions
+
+
+@pytest.mark.parametrize("action", ["duration_0", "duration_601", "duration_86400", "duration_bad"])
+async def test_invalid_duration_does_not_change_session(environment, action):
+    manager, clock, transport = environment
+    session = await start(manager, 11)
+    assert not await manager.control(11, 11, session.code_message, session.token, action)
+    assert session.deadline == 300
+    assert not transport.edits
+
+
+@pytest.mark.parametrize("action", ["back", "duration_1800"])
+async def test_in_flight_picker_edit_cannot_overwrite_new_control(environment, action):
+    manager, clock, transport = environment
+    session = await start(manager, 11)
+    mid = session.code_message
+    edit = transport.edit
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_edit(chat_id, message_id, text, buttons):
+        started.set()
+        await release.wait()
+        await edit(chat_id, message_id, text, buttons)
+
+    transport.edit = slow_edit
+    assert await manager.control(11, 11, mid, session.token, "extend")
+    await started.wait()
+    assert await manager.control(11, 11, mid, session.token, action)
+    release.set()
+    await settle()
+    message = transport.messages[11, mid]
+    assert button_labels(message) == [["Refresh", "Extend", "Stop"]]
+    expected = "30:00" if action == "duration_1800" else "05:00"
+    assert f"Session remaining: ~{expected}" in message.text
+    assert len(transport.edits) == 2
+
+
+@pytest.mark.parametrize("ending", ["stop", "cancel", "replace"])
+async def test_extended_session_cleanup(environment, ending):
+    manager, clock, transport = environment
+    session = await start(manager, 11)
+    mid = session.code_message
+    assert await manager.control(11, 11, mid, session.token, "duration_7200")
+    await settle()
+    assert await manager.control(11, 11, mid, session.token, "extend")
+    await settle()
+    if ending == "stop":
+        assert await manager.control(11, 11, mid, session.token, "stop")
+    elif ending == "cancel":
+        await manager.cancel(11, 11)
+    else:
+        replacement = await start(manager, 11, mid=2)
+        assert replacement.deadline == 300
+    await settle()
+    assert session.config is None
+    assert not session.tasks
     assert (11, mid) in transport.deleted

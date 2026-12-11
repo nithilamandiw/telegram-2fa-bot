@@ -1,5 +1,6 @@
 """A small transport boundary; API failures never expose requests or response bodies."""
 
+from dataclasses import dataclass
 from typing import Protocol
 
 from aiogram import Bot
@@ -21,7 +22,15 @@ class RateLimited(Unavailable):
         super().__init__("Telegram request rate limited.")
 
 
-Buttons = tuple[tuple[str, str], ...]
+ButtonRow = tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class ButtonRows:
+    rows: tuple[ButtonRow, ...]
+
+
+Buttons = ButtonRow | ButtonRows
 
 
 class Transport(Protocol):
@@ -31,15 +40,17 @@ class Transport(Protocol):
 
 
 def keyboard(buttons: Buttons) -> InlineKeyboardMarkup | None:
-    if not buttons:
+    rows = (
+        buttons.rows
+        if isinstance(buttons, ButtonRows)
+        else tuple(buttons[i : i + 2] for i in range(0, len(buttons), 2))
+    )
+    if not rows:
         return None
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text=label, callback_data=data)
-                for label, data in buttons[i : i + 2]
-            ]
-            for i in range(0, len(buttons), 2)
+            [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
+            for row in rows
         ]
     )
 

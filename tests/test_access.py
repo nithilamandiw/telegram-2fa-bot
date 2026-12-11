@@ -192,14 +192,17 @@ async def test_pagination_and_owner_only_commands(environment, access):
     assert "owner always allowed" in transport.sent[-1][2]
 
 
-async def test_revoked_buttons_and_database_failure_cannot_start_or_refresh(environment, access):
+@pytest.mark.parametrize("action", ["refresh", "extend", "back", "duration_600", "duration_7200"])
+async def test_revoked_buttons_and_database_failure_cannot_start_or_refresh(
+    environment, access, action
+):
     manager, _, transport = environment
     dp, bot = dispatcher(manager, access)
     access.store.set_status(22, "approved")
     await dp.feed_update(bot, message_update(user=22))
     await settle()
     session = manager.sessions[22]
-    data = f"refresh:{session.token}"
+    data = f"{action}:{session.token}"
     message_id = session.code_message
     await access.change(11, 22, "revoked")
     await settle()
@@ -299,3 +302,28 @@ async def test_revoke_serializes_with_submission_and_stops_background_refresh(
     assert len(transport.edits) == edits
     await dp.feed_update(bot, message_update(user=22, update_id=3))
     assert 22 not in manager.sessions
+
+
+async def test_duration_picker_dispatch_and_revocation(environment, access):
+    manager, _, transport = environment
+    access.store.set_status(22, "approved")
+    dp, bot = dispatcher(manager, access)
+    await dp.feed_update(bot, message_update(user=22))
+    await settle()
+    session = manager.sessions[22]
+    mid = session.code_message
+    for action in ("extend", "duration_7200"):
+        data = f"{action}:{session.token}"
+        await dp.feed_update(bot, callback_update(11, data, chat=22, message_id=mid))
+        assert session.deadline == 300
+        await dp.feed_update(bot, callback_update(22, data, message_id=mid))
+        await settle()
+        if action == "extend":
+            assert session.choosing_duration
+    assert session.deadline == 7200
+    assert "Session remaining: ~2:00:00" in transport.messages[22, mid].text
+    assert await access.change(11, 22, "revoked")
+    await settle()
+    assert session.config is None
+    assert not session.tasks
+    assert (22, mid) in transport.deleted

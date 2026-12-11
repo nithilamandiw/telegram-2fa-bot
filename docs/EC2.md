@@ -66,7 +66,7 @@ sudo docker compose up -d --build
 sudo docker compose ps
 ```
 
-The service should show `Up`. Test `/start`, code refresh, Stop, and five-minute expiry in Telegram using a dummy secret first.
+The service should show `Up`. Using a dummy secret, test `/start`, code refresh, Stop, and default five-minute expiry in Telegram. Check that Extend opens the 10 min / 30 min / 2h choices, a selection resets the remaining time, and Back returns without changing the timer.
 
 Start the private chat from the owner account before inviting users. Test a second account: `/start` → Request access → owner Approve/Deny. Use `/requests` to recover undelivered notifications, `/users` to list approvals, and `/revoke <user_id>` to remove access and end an active session. `/whoami` shows each user's own ID before approval.
 

@@ -9,7 +9,20 @@ from aiogram.methods import DeleteMessage, EditMessageText, SendMessage
 
 from app.config import Settings
 from app.main import ApplicationLogsOnly
-from app.transport import RateLimited, TelegramTransport, Unavailable
+from app.transport import ButtonRows, RateLimited, TelegramTransport, Unavailable, keyboard
+
+
+def test_keyboard_supports_explicit_rows_and_preserves_flat_layout():
+    buttons = (("One", "one"), ("Two", "two"), ("Three", "three"))
+    assert keyboard(()) is None
+    assert keyboard(ButtonRows(())) is None
+    flat = keyboard(buttons).inline_keyboard
+    assert [[button.text for button in row] for row in flat] == [["One", "Two"], ["Three"]]
+    explicit = keyboard(ButtonRows((buttons, (buttons[0],)))).inline_keyboard
+    assert [[button.text for button in row] for row in explicit] == [
+        ["One", "Two", "Three"], ["One"]
+    ]
+    assert [button.callback_data for button in explicit[0]] == ["one", "two", "three"]
 
 
 def test_missing_token_and_invalid_timezone_do_not_quote_values(monkeypatch):
