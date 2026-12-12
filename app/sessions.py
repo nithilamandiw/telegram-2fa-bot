@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 
 from app.config import DISPLAY_INTERVAL_SECONDS, PROMPT_SECONDS, REQUEST_SECONDS, SESSION_SECONDS
 from app.totp_service import InvalidSecret, TOTPConfig, generate, parse_secret
-from app.transport import ButtonRows, RateLimited, Transport, Unavailable
+from app.transport import ButtonRows, CopyButton, RateLimited, Transport, Unavailable
 
 logger = logging.getLogger(__name__)
 
@@ -316,7 +316,7 @@ class SessionManager:
         filled = max(0, min(10, math.ceil(remaining * 10 / total)))
         return "▓" * filled + "░" * (10 - filled)
 
-    def _display(self, session: Session) -> tuple[str, tuple[int, int, int, int]]:
+    def _display(self, session: Session) -> tuple[str, tuple[int, int, int, int], str]:
         # Synchronous generation leaves no local config object suspended across an await.
         assert session.config is not None
         now = self.clock.unix()
@@ -342,13 +342,15 @@ class SessionManager:
         )
         return text, (
             int(now) // session.config.period, code_remaining, session_remaining, session.revision
-        )
+        ), code
 
     @staticmethod
-    def _buttons(session: Session) -> ButtonRows:
+    def _buttons(session: Session, code: str) -> ButtonRows:
+        copy = (CopyButton("Copy code", code),)
         stop = ("Stop", f"stop:{session.token}")
         if session.choosing_duration:
             return ButtonRows((
+                copy,
                 (
                     ("10 min", f"duration_600:{session.token}"),
                     ("30 min", f"duration_1800:{session.token}"),
@@ -356,7 +358,7 @@ class SessionManager:
                 ),
                 (("Back", f"back:{session.token}"), stop),
             ))
-        return ButtonRows(((
+        return ButtonRows((copy, (
             ("Refresh", f"refresh:{session.token}"),
             ("Extend", f"extend:{session.token}"),
             stop,
@@ -365,10 +367,10 @@ class SessionManager:
     async def _render(self, session: Session) -> None:
         async with session.render_lock:
             while self._alive(session) and session.config is not None:
-                text, display = self._display(session)
+                text, display, code = self._display(session)
                 if display == session.last_display and session.code_message is not None:
                     return
-                buttons = self._buttons(session)
+                buttons = self._buttons(session, code)
                 try:
                     timeout = min(REQUEST_SECONDS, session.deadline - self.clock.monotonic())
                     if timeout <= 0:

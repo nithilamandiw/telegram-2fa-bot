@@ -9,7 +9,14 @@ from aiogram.methods import DeleteMessage, EditMessageText, SendMessage
 
 from app.config import Settings
 from app.main import ApplicationLogsOnly
-from app.transport import ButtonRows, RateLimited, TelegramTransport, Unavailable, keyboard
+from app.transport import (
+    ButtonRows,
+    CopyButton,
+    RateLimited,
+    TelegramTransport,
+    Unavailable,
+    keyboard,
+)
 
 
 def test_keyboard_supports_explicit_rows_and_preserves_flat_layout():
@@ -23,6 +30,33 @@ def test_keyboard_supports_explicit_rows_and_preserves_flat_layout():
         ["One", "Two", "Three"], ["One"]
     ]
     assert [button.callback_data for button in explicit[0]] == ["one", "two", "three"]
+
+
+@pytest.mark.parametrize("explicit_rows", [False, True])
+async def test_copy_button_payload_and_protection_on_send_and_edit(explicit_rows):
+    bot = SimpleNamespace(
+        send_message=AsyncMock(return_value=SimpleNamespace(message_id=42)),
+        edit_message_text=AsyncMock(),
+    )
+    transport = TelegramTransport(bot)
+    for code in ("001234", "00005678"):
+        row = (CopyButton("Copy code", code), ("Stop", "stop:token"))
+        buttons = ButtonRows((row,)) if explicit_rows else row
+        text = f"Your 2FA code: <code>{code}</code>"
+        assert await transport.send(11, text, buttons) == 42
+        assert bot.send_message.call_args.kwargs["protect_content"] is False
+        await transport.edit(11, 42, text, buttons)
+        for method in (bot.send_message, bot.edit_message_text):
+            payload = method.call_args.kwargs["reply_markup"].model_dump(exclude_none=True)
+            assert payload["inline_keyboard"] == [[
+                {"text": "Copy code", "copy_text": {"text": code}},
+                {"text": "Stop", "callback_data": "stop:token"},
+            ]]
+        assert code not in repr(buttons)
+    await transport.send(11, "Prompt")
+    assert bot.send_message.call_args.kwargs["protect_content"] is True
+    await transport.send(11, "Welcome", (("Generate codes", "generate"),))
+    assert bot.send_message.call_args.kwargs["protect_content"] is True
 
 
 def test_missing_token_and_invalid_timezone_do_not_quote_values(monkeypatch):

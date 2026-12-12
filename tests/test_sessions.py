@@ -152,6 +152,7 @@ async def test_retry_regenerates_code_and_does_not_replay_old_window(environment
     await clock.advance(35)
     expected = generate(parse_secret(DUMMY_SECRET), clock.unix())[0]
     assert f"<code>{expected}</code>" in transport.edits[-1][2]
+    assert copied_code(transport.messages[11, session.code_message]) == expected
     assert session.deadline == 300
 
 
@@ -380,24 +381,64 @@ def button_labels(message):
     return [[button.text for button in row] for row in keyboard(message.buttons).inline_keyboard]
 
 
+def copied_code(message):
+    buttons = keyboard(message.buttons).inline_keyboard
+    copies = [button for row in buttons for button in row if button.copy_text is not None]
+    assert len(copies) == 1
+    assert copies[0].callback_data is None
+    code = copies[0].copy_text.text
+    assert f"Your 2FA code: <code>{code}</code>" in message.text
+    return code
+
+
+@pytest.mark.parametrize("digits", [6, 8])
+async def test_copy_matches_display_with_leading_zeros_and_after_rollover(environment, digits):
+    manager, clock, transport = environment
+    secret = f"otpauth://totp/test?secret={DUMMY_SECRET}&digits={digits}"
+    config = parse_secret(secret)
+    # Find a real TOTP with a leading zero to catch accidental numeric conversion.
+    for offset in range(100):
+        timestamp = clock.unix() + offset * config.period
+        expected = generate(config, timestamp)[0]
+        if expected.startswith("0"):
+            clock.wall = timestamp
+            break
+    else:
+        pytest.fail("No leading-zero code found in test windows")
+    session = await start(manager, 11, secret=secret)
+    mid = session.code_message
+    assert copied_code(transport.messages[11, mid]) == expected
+    assert len(expected) == digits
+    await clock.advance(config.period)
+    updated = generate(config, clock.unix())[0]
+    assert updated != expected
+    assert copied_code(transport.messages[11, mid]) == updated
+    assert len(transport.sent) == 1
+
+
 async def test_extend_picker_back_and_live_updates(environment):
     manager, clock, transport = environment
     session = await start(manager, 11)
     mid = session.code_message
-    assert button_labels(transport.messages[11, mid]) == [["Refresh", "Extend", "Stop"]]
+    assert button_labels(transport.messages[11, mid]) == [
+        ["Copy code"], ["Refresh", "Extend", "Stop"]
+    ]
     assert await manager.control(11, 11, mid, session.token, "extend")
     await settle()
-    picker = [["10 min", "30 min", "2h"], ["Back", "Stop"]]
+    picker = [["Copy code"], ["10 min", "30 min", "2h"], ["Back", "Stop"]]
     assert button_labels(transport.messages[11, mid]) == picker
     await clock.advance(30)
     message = transport.messages[11, mid]
     assert button_labels(message) == picker
+    assert copied_code(message) == generate(session.config, clock.unix())[0]
     assert "Session remaining: ~04:30" in message.text
     expected = generate(parse_secret(DUMMY_SECRET), clock.unix())[0]
     assert f"<code>{expected}</code>" in message.text
     assert await manager.control(11, 11, mid, session.token, "back")
     await settle()
-    assert button_labels(transport.messages[11, mid]) == [["Refresh", "Extend", "Stop"]]
+    assert button_labels(transport.messages[11, mid]) == [
+        ["Copy code"], ["Refresh", "Extend", "Stop"]
+    ]
     assert session.deadline == 300
     assert len(transport.sent) == 1
 
@@ -421,7 +462,7 @@ async def test_duration_resets_remaining_and_expires_at_new_deadline(
     end = datetime.fromtimestamp(clock.unix() + duration, manager.timezone).strftime("%H:%M:%S")
     assert f"Session ends at: {end}" in message.text
     assert session.deadline == 120 + duration
-    assert button_labels(message) == [["Refresh", "Extend", "Stop"]]
+    assert button_labels(message) == [["Copy code"], ["Refresh", "Extend", "Stop"]]
     await clock.advance(180)
     assert manager.sessions[11] is session  # Original five-minute deadline.
     await clock.advance(duration - 181, wall_seconds=-3600)
@@ -519,7 +560,7 @@ async def test_in_flight_picker_edit_cannot_overwrite_new_control(environment, a
     release.set()
     await settle()
     message = transport.messages[11, mid]
-    assert button_labels(message) == [["Refresh", "Extend", "Stop"]]
+    assert button_labels(message) == [["Copy code"], ["Refresh", "Extend", "Stop"]]
     expected = "30:00" if action == "duration_1800" else "05:00"
     assert f"Session remaining: ~{expected}" in message.text
     assert len(transport.edits) == 2

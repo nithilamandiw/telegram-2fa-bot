@@ -44,6 +44,7 @@ Refresh in: ~25s
 Session remaining: ~04:55
 ▓▓▓▓▓▓▓▓▓▓
 
+[ Copy code ]
 [ Refresh ]  [ Extend ]  [ Stop ]
 ```
 
@@ -145,11 +146,14 @@ Unapproved people can check their own ID with `/whoami`, view access status, and
 | `/whoami` | Your own numeric Telegram user ID; available before approval |
 | `/generate` | Request a secret; the prompt expires after one minute |
 | Send a Base32 secret or `otpauth://totp/...` link | Start a five-minute session |
+| **Copy code** | Copy only the displayed code, including leading zeros, to the clipboard |
 | **Refresh** | Update the code and timers without extending the session |
 | **Extend** | Show **10 min**, **30 min**, and **2h** choices in the same message |
 | **Stop** or `/cancel` | End the session and attempt message cleanup |
 
 Selecting a duration resets the remaining time from the moment you click; it does not add time to the existing countdown. Choices are repeatable, and choosing a shorter duration shortens the session. The progress bar resets and the main buttons return. **Back** closes the choices without changing the timer; codes and countdowns keep updating while the choices are open. Remaining time uses `H:MM:SS` for an hour or more and `MM:SS` below an hour.
+
+Use **Copy code** on Telegram mobile or desktop. The button updates with the code and stays available while choosing a session duration. If an older client does not show the button, update Telegram or copy the code text manually. Code messages allow copying and forwarding; other bot messages remain protected. Deleting a session message does not clear a code already copied to your clipboard.
 
 A new valid secret replaces only that user's session. The bot attempts to delete secret messages immediately and session messages when finished.
 

@@ -1,11 +1,11 @@
 """A small transport boundary; API failures never expose requests or response bodies."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramRetryAfter
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup
 
 
 class Unavailable(Exception):
@@ -22,7 +22,13 @@ class RateLimited(Unavailable):
         super().__init__("Telegram request rate limited.")
 
 
-ButtonRow = tuple[tuple[str, str], ...]
+@dataclass(frozen=True)
+class CopyButton:
+    label: str
+    text: str = field(repr=False)
+
+
+ButtonRow = tuple[tuple[str, str] | CopyButton, ...]
 
 
 @dataclass(frozen=True)
@@ -49,7 +55,12 @@ def keyboard(buttons: Buttons) -> InlineKeyboardMarkup | None:
         return None
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=label, callback_data=data) for label, data in row]
+            [
+                InlineKeyboardButton(text=button.label, copy_text=CopyTextButton(text=button.text))
+                if isinstance(button, CopyButton)
+                else InlineKeyboardButton(text=button[0], callback_data=button[1])
+                for button in row
+            ]
             for row in rows
         ]
     )
@@ -60,13 +71,18 @@ class TelegramTransport:
         self.bot = bot
 
     async def send(self, chat_id: int, text: str, buttons: Buttons = ()) -> int:
+        markup = keyboard(buttons)
+        # Copyable messages must also allow native text selection on mobile clients.
+        copyable = markup is not None and any(
+            button.copy_text is not None for row in markup.inline_keyboard for button in row
+        )
         try:
             message = await self.bot.send_message(
                 chat_id,
                 text,
                 parse_mode="HTML",
-                reply_markup=keyboard(buttons),
-                protect_content=True,
+                reply_markup=markup,
+                protect_content=not copyable,
             )
             return message.message_id
         except TelegramRetryAfter as exc:
